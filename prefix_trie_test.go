@@ -144,6 +144,33 @@ func TestPrefixTrieMatchesHasPrefix(t *testing.T) {
 	}
 }
 
+func TestTopicSetPromotes(t *testing.T) {
+	var set topicSet
+	for i := 0; i < smallTopicLimit; i++ {
+		set.insert([]byte{byte(i)})
+	}
+	if set.trie != nil {
+		t.Fatal("topic set promoted before the limit")
+	}
+	if !set.match([]byte{0, 1}) {
+		t.Fatal("small set missed a prefix")
+	}
+	set.insert([]byte("promoted"))
+	if set.trie == nil || set.small != nil {
+		t.Fatal("topic set did not promote to a trie")
+	}
+	if !set.match([]byte("promoted-topic")) || !set.match([]byte{1, 2}) {
+		t.Fatal("promoted set lost a subscription")
+	}
+	set.remove([]byte{1})
+	if set.match([]byte{1, 2}) {
+		t.Fatal("removed prefix still matches")
+	}
+	if !set.match([]byte{0}) {
+		t.Fatal("remaining prefix should match")
+	}
+}
+
 func naivePrefixMatch(subs [][]byte, topic []byte) bool {
 	for _, k := range subs {
 		if bytes.HasPrefix(topic, k) {

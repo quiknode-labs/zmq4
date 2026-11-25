@@ -5,6 +5,8 @@
 package zmq4
 
 import (
+	"bufio"
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -12,7 +14,58 @@ import (
 	"net"
 	"sync"
 	"sync/atomic"
+	"time"
 )
+
+const (
+	// readBufSize is the read-ahead buffer on each connection. Small ZMTP
+	// frames otherwise cost a syscall per header and another per body.
+	readBufSize = 8192
+
+	// coalesceMax is the largest frame group copied into one Write.
+	// Larger payloads are gathered with writev so the body is not copied.
+	coalesceMax = 2048
+
+	cipherPoolMax = 64 << 10
+)
+
+var coalescePool = sync.Pool{
+	New: func() any {
+		return &byteBox{b: make([]byte, coalesceMax)}
+	},
+}
+
+var cipherPool = sync.Pool{
+	New: func() any {
+		return &cipherBox{b: make([]byte, 4096)}
+	},
+}
+
+type byteBox struct{ b []byte }
+
+type cipherBox struct{ b []byte }
+
+func getCoalesce(n int) (*byteBox, []byte) {
+	if n > coalesceMax {
+		return nil, make([]byte, n)
+	}
+	box := coalescePool.Get().(*byteBox)
+	if cap(box.b) < n {
+		box.b = make([]byte, coalesceMax)
+	}
+	return box, box.b[:n]
+}
+
+func getCipher(n int) (*cipherBox, []byte) {
+	if n > cipherPoolMax {
+		return nil, make([]byte, n)
+	}
+	box := cipherPool.Get().(*cipherBox)
+	if cap(box.b) < n {
+		box.b = make([]byte, n)
+	}
+	return box, box.b[:n]
+}
 
 var ErrClosedConn = errors.New("zmq4: read/write on closed connection")
 
@@ -22,7 +75,9 @@ type Conn struct {
 	typ    SocketType
 	id     SocketIdentity
 	rw     net.Conn
+	rd     *bufio.Reader
 	sec    Security
+	enc    SecurityEncryption // nil unless sec encrypts frames
 	Server bool
 	Meta   Metadata
 	Peer   struct {
@@ -31,8 +86,13 @@ type Conn struct {
 		NonceIdx uint64
 	}
 
+	wmu    sync.Mutex // serializes writes; frame bytes must not interleave
 	mu     sync.RWMutex
 	topics topicSet // subscribed topic prefixes
+
+	// hdrScratch holds the 9-byte header for a single-frame writev so the
+	// header does not allocate. Multipart writes use their own buffer.
+	hdrScratch [9]byte
 
 	closed         int32
 	onCloseErrorCB func(c *Conn)
@@ -49,9 +109,16 @@ func (c *Conn) Read(p []byte) (int, error) {
 	if c.Closed() {
 		return 0, ErrClosedConn
 	}
-	n, err := io.ReadFull(c.rw, p)
+	n, err := io.ReadFull(c.ioReader(), p)
 	c.checkIO(err)
 	return n, err
+}
+
+func (c *Conn) ioReader() io.Reader {
+	if c.rd != nil {
+		return c.rd
+	}
+	return c.rw
 }
 
 func (c *Conn) Write(p []byte) (int, error) {
@@ -87,10 +154,14 @@ func Open(rw net.Conn, sec Security, sockType SocketType, sockID SocketIdentity,
 		typ:            sockType,
 		id:             sockID,
 		rw:             rw,
+		rd:             bufio.NewReaderSize(rw, readBufSize),
 		sec:            sec,
 		Server:         server,
 		Meta:           make(Metadata),
 		onCloseErrorCB: onCloseErrorCB,
+	}
+	if enc, ok := sec.(SecurityEncryption); ok {
+		conn.enc = enc
 	}
 	conn.Meta[sysSockType] = string(conn.typ)
 	conn.Meta[sysSockID] = conn.id.String()
@@ -149,7 +220,7 @@ func (conn *Conn) greet() error {
 	}
 
 	var recv greeting
-	err = recv.read(conn.rw)
+	err = recv.read(conn.ioReader())
 	if err != nil {
 		conn.checkIO(err)
 		return fmt.Errorf("zmq4: could not recv greeting: %w", err)
@@ -170,6 +241,8 @@ func (conn *Conn) greet() error {
 
 // SendCmd sends a ZMTP command over the wire.
 func (c *Conn) SendCmd(name string, body []byte) error {
+	c.wmu.Lock()
+	defer c.wmu.Unlock()
 	if c.Closed() {
 		return ErrClosedConn
 	}
@@ -178,30 +251,80 @@ func (c *Conn) SendCmd(name string, body []byte) error {
 	if err != nil {
 		return err
 	}
-	return c.send(true, buf, false)
+	return c.writeOne(true, buf, false)
 }
 
 // SendMsg sends a ZMTP message over the wire.
 func (c *Conn) SendMsg(msg Msg) error {
+	return c.sendMsg(msg, time.Time{})
+}
+
+// sendMsg writes msg, returning context.DeadlineExceeded when deadline is set
+// and the socket write times out. deadline's zero value waits without a timeout.
+func (c *Conn) sendMsg(msg Msg, deadline time.Time) error {
+	c.wmu.Lock()
+	defer c.wmu.Unlock()
 	if c.Closed() {
 		return ErrClosedConn
 	}
-	if msg.multipart {
-		return c.sendMulti(msg)
+	stop := c.armWriteDeadline(deadline)
+	defer stop()
+	err := c.writeFrames(msg.Frames)
+	if err != nil && !deadline.IsZero() && isNetTimeout(err) {
+		return context.DeadlineExceeded
 	}
+	return err
+}
 
-	nframes := len(msg.Frames)
-	for i, frame := range msg.Frames {
-		var more bool
-		if i < nframes-1 {
-			more = true
-		}
-		err := c.send(false, frame, more)
-		if err != nil {
-			return fmt.Errorf("zmq4: error sending frame %d/%d: %w", i+1, nframes, err)
+// sendMsgs writes msgs in one gather when there is more than one.
+// The caller filters subscriptions; each message keeps its own MORE bits.
+func (c *Conn) sendMsgs(msgs []Msg) error {
+	if len(msgs) == 0 {
+		return nil
+	}
+	if len(msgs) == 1 {
+		return c.SendMsg(msgs[0])
+	}
+	c.wmu.Lock()
+	defer c.wmu.Unlock()
+	if c.Closed() {
+		return ErrClosedConn
+	}
+	n := 0
+	for i := range msgs {
+		n += len(msgs[i].Frames)
+	}
+	if n == 0 {
+		return nil
+	}
+	bodies := make([][]byte, 0, n)
+	flags := make([]byte, 0, n)
+	for i := range msgs {
+		frames := msgs[i].Frames
+		nf := len(frames)
+		for j, frame := range frames {
+			body, fl, err := c.prepare(false, frame, j < nf-1)
+			if err != nil {
+				return err
+			}
+			bodies = append(bodies, body)
+			flags = append(flags, fl)
 		}
 	}
-	return nil
+	return c.writePrepared(bodies, flags)
+}
+
+func (c *Conn) armWriteDeadline(deadline time.Time) func() {
+	if deadline.IsZero() || c.rw == nil {
+		return func() {}
+	}
+	_ = c.rw.SetWriteDeadline(deadline)
+	return func() { _ = c.rw.SetWriteDeadline(time.Time{}) }
+}
+
+func isNetTimeout(err error) bool {
+	var ne net.Error
+	return errors.As(err, &ne) && ne.Timeout()
 }
 
 // RecvMsg receives a ZMTP message from the wire.
@@ -289,108 +412,143 @@ func (c *Conn) RecvCmd() (Cmd, error) {
 	return cmd, nil
 }
 
-func (c *Conn) sendMulti(msg Msg) error {
-	var buffers net.Buffers
-
-	nframes := len(msg.Frames)
-	for i, frame := range msg.Frames {
-		var flag byte
-		var more bool
-		if i < nframes-1 {
-			flag ^= hasMoreBitFlag
-			more = true
-		}
-
-		if sec, ok := c.sec.(SecurityEncryption); ok {
-			encrypt, err := sec.Encrypt(c, frame, more)
+func (c *Conn) writeFrames(frames [][]byte) error {
+	switch len(frames) {
+	case 0:
+		return nil
+	case 1:
+		return c.writeOne(false, frames[0], false)
+	default:
+		bodies := make([][]byte, len(frames))
+		flags := make([]byte, len(frames))
+		for i, frame := range frames {
+			body, fl, err := c.prepare(false, frame, i < len(frames)-1)
 			if err != nil {
 				return err
 			}
-			frame = encrypt
+			bodies[i] = body
+			flags[i] = fl
 		}
-
-		size := len(frame)
-		isLong := size > 255
-		if isLong {
-			flag ^= isLongBitFlag
-		}
-
-		var (
-			hdr = [8 + 1]byte{flag}
-			hsz int
-		)
-		if isLong {
-			hsz = 9
-			binary.BigEndian.PutUint64(hdr[1:], uint64(size))
-		} else {
-			hsz = 2
-			hdr[1] = uint8(size)
-		}
-
-		buffers = append(buffers, hdr[:hsz], frame)
+		return c.writePrepared(bodies, flags)
 	}
-
-	if _, err := buffers.WriteTo(c.rw); err != nil {
-		c.checkIO(err)
-		return err
-	}
-
-	return nil
 }
 
-func (c *Conn) send(isCommand bool, body []byte, more bool) error {
+// prepare applies CURVE sealing and the ZMTP flag bits for one frame.
+// Encrypted frames carry MORE inside the box, not on the outer header.
+func (c *Conn) prepare(isCommand bool, body []byte, more bool) ([]byte, byte, error) {
 	var flag byte
-
-	// commands should not be encrypted.
-	if sec, ok := c.sec.(SecurityEncryption); ok && !isCommand {
-		encrypt, err := sec.Encrypt(c, body, more)
+	if c.enc != nil && !isCommand {
+		out, err := c.enc.Encrypt(c, body, more)
 		if err != nil {
 			c.checkIO(err)
-			return err
+			return nil, 0, err
 		}
-		body = encrypt
+		body = out
 	} else if more {
 		flag ^= hasMoreBitFlag
 	}
-
-	// Long flag
-	size := len(body)
-	isLong := size > 255
-	if isLong {
+	if len(body) > 255 {
 		flag ^= isLongBitFlag
 	}
-
 	if isCommand {
 		flag ^= isCommandBitFlag
 	}
+	return body, flag, nil
+}
 
-	var (
-		hdr = [8 + 1]byte{flag}
-		hsz int
-	)
-
-	// Write out the message itself
-	if isLong {
-		hsz = 9
-		binary.BigEndian.PutUint64(hdr[1:], uint64(size))
-	} else {
-		hsz = 2
-		hdr[1] = uint8(size)
+func (c *Conn) writeOne(isCommand bool, frame []byte, more bool) error {
+	body, fl, err := c.prepare(isCommand, frame, more)
+	if err != nil {
+		return err
 	}
-	if _, err := c.rw.Write(hdr[:hsz]); err != nil {
+	hlen := encodeHeaderInto(c.hdrScratch[:], fl, len(body))
+	total := hlen + len(body)
+	if total <= coalesceMax {
+		box, buf := getCoalesce(total)
+		copy(buf, c.hdrScratch[:hlen])
+		copy(buf[hlen:], body)
+		err = writeFull(c.rw, buf)
+		if box != nil {
+			coalescePool.Put(box)
+		}
+		c.checkIO(err)
+		return err
+	}
+	bufs := net.Buffers{c.hdrScratch[:hlen], body}
+	_, err = bufs.WriteTo(c.rw)
+	c.checkIO(err)
+	return err
+}
+
+func (c *Conn) writePrepared(bodies [][]byte, flags []byte) error {
+	total := 0
+	for _, body := range bodies {
+		if len(body) > 255 {
+			total += 9
+		} else {
+			total += 2
+		}
+		total += len(body)
+	}
+	if total <= coalesceMax {
+		box, buf := getCoalesce(total)
+		off := 0
+		for i, body := range bodies {
+			off += encodeHeaderInto(buf[off:], flags[i], len(body))
+			off += copy(buf[off:], body)
+		}
+		err := writeFull(c.rw, buf[:off])
+		if box != nil {
+			coalescePool.Put(box)
+		}
 		c.checkIO(err)
 		return err
 	}
 
-	if _, err := c.rw.Write(body); err != nil {
-		c.checkIO(err)
-		return err
+	hdrs := make([]byte, len(bodies)*9)
+	bufs := make(net.Buffers, 0, len(bodies)*2)
+	base := 0
+	for i, body := range bodies {
+		n := encodeHeaderInto(hdrs[base:base+9], flags[i], len(body))
+		bufs = append(bufs, hdrs[base:base+n])
+		base += 9
+		if len(body) > 0 {
+			bufs = append(bufs, body)
+		}
 	}
+	_, err := bufs.WriteTo(c.rw)
+	c.checkIO(err)
+	return err
+}
 
+func encodeHeaderInto(dst []byte, flag byte, size int) int {
+	dst[0] = flag
+	if size > 255 {
+		binary.BigEndian.PutUint64(dst[1:9], uint64(size))
+		return 9
+	}
+	dst[1] = uint8(size)
+	return 2
+}
+
+func writeFull(w io.Writer, p []byte) error {
+	for len(p) > 0 {
+		n, err := w.Write(p)
+		if n > 0 {
+			p = p[n:]
+		}
+		if err != nil {
+			return err
+		}
+		if n == 0 {
+			return io.ErrShortWrite
+		}
+	}
 	return nil
 }
 
-// read returns the isCommand flag, the body of the message, and optionally an error
+// read returns the next ZMTP message. Frame bodies for encrypted peers are
+// decrypted in place of the ciphertext, which is returned to a pool.
 func (c *Conn) read() Msg {
 	var (
 		header  [2]byte
@@ -399,36 +557,30 @@ func (c *Conn) read() Msg {
 
 		hasMore = true
 		isCmd   = false
+		rd      = c.ioReader()
 	)
 
 	for hasMore {
-
-		// Read out the header
-		_, msg.err = io.ReadFull(c.rw, header[:])
+		_, msg.err = io.ReadFull(rd, header[:])
 		if msg.err != nil {
 			c.checkIO(msg.err)
 			return msg
 		}
 
 		fl := flag(header[0])
-
 		hasMore = fl.hasMore()
 		isCmd = isCmd || fl.isCommand()
 
-		// Determine the actual length of the body
 		size := uint64(header[1])
 		if fl.isLong() {
-			// We read 2 bytes of the header already
-			// In case of a long message, the length is bytes 2-8 of the header
-			// We already have the first byte, so assign it, and then read the rest
+			// Two header bytes are already consumed. The first length byte
+			// is header[1]; the rest is the following seven bytes.
 			longHdr[0] = header[1]
-
-			_, msg.err = io.ReadFull(c.rw, longHdr[1:])
+			_, msg.err = io.ReadFull(rd, longHdr[1:])
 			if msg.err != nil {
 				c.checkIO(msg.err)
 				return msg
 			}
-
 			size = binary.BigEndian.Uint64(longHdr[:])
 		}
 
@@ -437,28 +589,41 @@ func (c *Conn) read() Msg {
 			return msg
 		}
 
-		body := make([]byte, size)
-		_, msg.err = io.ReadFull(c.rw, body)
+		n := int(size)
+		var (
+			body   []byte
+			pooled *cipherBox
+		)
+		// NULL and PLAIN return the body to the caller, so it cannot be pooled.
+		// CURVE ciphertext is discarded after Decrypt.
+		if c.enc != nil && !isCmd {
+			pooled, body = getCipher(n)
+		} else {
+			body = make([]byte, n)
+		}
+		_, msg.err = io.ReadFull(rd, body)
 		if msg.err != nil {
+			if pooled != nil {
+				cipherPool.Put(pooled)
+			}
 			c.checkIO(msg.err)
 			return msg
 		}
 
-		// fast path for NULL security: we bypass the bytes.Buffer allocation.
-		switch c.sec.Type() {
-		case NullSecurity: // FIXME(sbinet): also do that for non-encrypted PLAIN?
-			msg.Frames = append(msg.Frames, body)
-			continue
-		}
-
-		if sec, ok := c.sec.(SecurityEncryption); ok && !isCmd {
-			decrypt, more, err := sec.Decrypt(c, body)
+		if pooled != nil {
+			plain, more, err := c.enc.Decrypt(c, body)
+			cipherPool.Put(pooled)
 			if err != nil {
 				msg.err = err
 				return msg
 			}
-			body = decrypt
+			body = plain
 			hasMore = more
+		}
+		if msg.Frames == nil {
+			// Spare capacity lets ROUTER prepend the peer identity without
+			// allocating a new frame slice for the common single-frame message.
+			msg.Frames = make([][]byte, 0, 2)
 		}
 		msg.Frames = append(msg.Frames, body)
 	}

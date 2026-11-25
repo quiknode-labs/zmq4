@@ -32,7 +32,7 @@ type Conn struct {
 	}
 
 	mu     sync.RWMutex
-	topics prefixTrie // subscribed topic prefixes
+	topics topicSet // subscribed topic prefixes
 
 	closed         int32
 	onCloseErrorCB func(c *Conn)

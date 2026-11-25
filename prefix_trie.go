@@ -4,6 +4,83 @@
 
 package zmq4
 
+import "bytes"
+
+// smallTopicLimit is the subscription count at which a linear scan stops
+// beating a trie. Peers usually hold a handful of prefixes.
+const smallTopicLimit = 8
+
+// topicSet matches subscription prefixes. A short list is scanned with
+// bytes.HasPrefix. Past smallTopicLimit the set promotes to a trie and stays
+// there.
+type topicSet struct {
+	small [][]byte
+	trie  *prefixTrie
+}
+
+func (t *topicSet) insert(key []byte) {
+	if t.trie != nil {
+		t.trie.insert(key)
+		return
+	}
+	for _, k := range t.small {
+		if bytes.Equal(k, key) {
+			return
+		}
+	}
+	if len(t.small) == smallTopicLimit {
+		tr := &prefixTrie{}
+		for _, k := range t.small {
+			tr.insert(k)
+		}
+		tr.insert(key)
+		t.trie = tr
+		t.small = nil
+		return
+	}
+	// Copy: the caller may reuse the subscription frame.
+	t.small = append(t.small, append([]byte(nil), key...))
+}
+
+func (t *topicSet) remove(key []byte) {
+	if t.trie != nil {
+		t.trie.remove(key)
+		return
+	}
+	for i, k := range t.small {
+		if bytes.Equal(k, key) {
+			t.small = append(t.small[:i], t.small[i+1:]...)
+			return
+		}
+	}
+}
+
+func (t *topicSet) match(topic []byte) bool {
+	if t.trie != nil {
+		return t.trie.match(topic)
+	}
+	for _, k := range t.small {
+		if bytes.HasPrefix(topic, k) {
+			return true
+		}
+	}
+	return false
+}
+
+func (t *topicSet) keys() []string {
+	if t.trie != nil {
+		return t.trie.keys()
+	}
+	if len(t.small) == 0 {
+		return nil
+	}
+	keys := make([]string, len(t.small))
+	for i, k := range t.small {
+		keys[i] = string(k)
+	}
+	return keys
+}
+
 // prefixTrie is a byte-alphabet trie of subscription prefixes.
 // A topic matches if any inserted key is a prefix of the topic,
 // including the empty key which matches every topic.

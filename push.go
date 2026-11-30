@@ -82,15 +82,18 @@ func (push *pushSocket) SetOption(name string, value interface{}) error {
 }
 
 // pushWriter sends each message to one peer, rotating through the peers.
+// A send waits while no peer is connected.
 type pushWriter struct {
 	mu   sync.Mutex
+	cond *sync.Cond
 	ws   []*Conn
 	next int
-	sem  *semaphore
 }
 
 func newPushWriter() *pushWriter {
-	return &pushWriter{sem: newSemaphore()}
+	w := &pushWriter{}
+	w.cond = sync.NewCond(&w.mu)
+	return w
 }
 
 func (w *pushWriter) Close() error {
@@ -110,8 +113,8 @@ func (w *pushWriter) Close() error {
 
 func (w *pushWriter) addConn(c *Conn) {
 	w.mu.Lock()
-	w.sem.enable()
 	w.ws = append(w.ws, c)
+	w.cond.Broadcast()
 	w.mu.Unlock()
 }
 
@@ -140,13 +143,36 @@ func (w *pushWriter) rmConn(c *Conn) {
 }
 
 func (w *pushWriter) write(ctx context.Context, msg Msg) error {
-	w.sem.lock(ctx)
-	w.mu.Lock()
-	n := len(w.ws)
-	if n == 0 {
-		w.mu.Unlock()
-		return nil
+	peer, err := w.readyPeer(ctx)
+	if err != nil {
+		return err
 	}
+
+	grp, _ := errgrp.WithContext(ctx)
+	grp.Go(func() error {
+		return peer.SendMsg(msg)
+	})
+	return grp.Wait()
+}
+
+// readyPeer returns the next peer, waiting until one is connected or ctx ends.
+func (w *pushWriter) readyPeer(ctx context.Context) (*Conn, error) {
+	stop := context.AfterFunc(ctx, func() {
+		w.mu.Lock()
+		w.cond.Broadcast()
+		w.mu.Unlock()
+	})
+	defer stop()
+
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	for len(w.ws) == 0 {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		w.cond.Wait()
+	}
+	n := len(w.ws)
 	if w.next >= n {
 		w.next = 0
 	}
@@ -155,13 +181,7 @@ func (w *pushWriter) write(ctx context.Context, msg Msg) error {
 	if w.next >= n {
 		w.next = 0
 	}
-	w.mu.Unlock()
-
-	grp, _ := errgrp.WithContext(ctx)
-	grp.Go(func() error {
-		return peer.SendMsg(msg)
-	})
-	return grp.Wait()
+	return peer, nil
 }
 
 var (

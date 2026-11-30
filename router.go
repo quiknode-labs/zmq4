@@ -5,12 +5,9 @@
 package zmq4
 
 import (
-	"bytes"
 	"context"
 	"net"
 	"sync"
-
-	"golang.org/x/sync/errgroup"
 )
 
 // NewRouter returns a new ROUTER ZeroMQ socket.
@@ -172,16 +169,19 @@ func (q *routerQReader) listen(ctx context.Context, r *Conn) {
 	}
 }
 
+// routerMWriter routes outbound messages by peer identity.
+// A later connection with the same identity replaces the previous route.
 type routerMWriter struct {
 	ctx context.Context
 	mu  sync.Mutex
-	ws  []*Conn
+	ws  map[string]*Conn // keyed by peer Identity
 	sem *semaphore
 }
 
 func newRouterMWriter(ctx context.Context) *routerMWriter {
 	return &routerMWriter{
 		ctx: ctx,
+		ws:  make(map[string]*Conn),
 		sem: newSemaphore(),
 	}
 }
@@ -202,8 +202,11 @@ func (w *routerMWriter) Close() error {
 
 func (mw *routerMWriter) addConn(w *Conn) {
 	mw.mu.Lock()
+	if mw.ws == nil {
+		mw.ws = make(map[string]*Conn)
+	}
 	mw.sem.enable()
-	mw.ws = append(mw.ws, w)
+	mw.ws[w.Peer.Meta[sysSockID]] = w
 	mw.mu.Unlock()
 }
 
@@ -211,37 +214,22 @@ func (mw *routerMWriter) rmConn(w *Conn) {
 	mw.mu.Lock()
 	defer mw.mu.Unlock()
 
-	cur := -1
-	for i := range mw.ws {
-		if mw.ws[i] == w {
-			cur = i
-			break
-		}
-	}
-	if cur >= 0 {
-		mw.ws = append(mw.ws[:cur], mw.ws[cur+1:]...)
+	id := w.Peer.Meta[sysSockID]
+	if mw.ws[id] == w {
+		delete(mw.ws, id)
 	}
 }
 
 func (w *routerMWriter) write(ctx context.Context, msg Msg) error {
 	w.sem.lock(ctx)
-	grp, _ := errgroup.WithContext(ctx)
+	id := string(msg.Frames[0])
 	w.mu.Lock()
-	id := msg.Frames[0]
-	dmsg := NewMsgFrom(msg.Frames[1:]...)
-	for i := range w.ws {
-		ww := w.ws[i]
-		pid := []byte(ww.Peer.Meta[sysSockID])
-		if !bytes.Equal(pid, id) {
-			continue
-		}
-		grp.Go(func() error {
-			return ww.SendMsg(dmsg)
-		})
-	}
-	err := grp.Wait()
+	peer := w.ws[id]
 	w.mu.Unlock()
-	return err
+	if peer == nil {
+		return nil
+	}
+	return peer.SendMsg(NewMsgFrom(msg.Frames[1:]...))
 }
 
 var (

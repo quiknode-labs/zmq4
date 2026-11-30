@@ -8,6 +8,9 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"sync"
+
+	errgrp "github.com/quiknode-labs/zmq4/internal/errgroup"
 )
 
 // NewPush returns a new PUSH ZeroMQ socket.
@@ -15,6 +18,7 @@ import (
 func NewPush(ctx context.Context, opts ...Option) Socket {
 	push := &pushSocket{newSocket(ctx, Push, opts...)}
 	push.sck.r = nil
+	push.sck.w = newPushWriter()
 	return push
 }
 
@@ -77,6 +81,90 @@ func (push *pushSocket) SetOption(name string, value interface{}) error {
 	return push.sck.SetOption(name, value)
 }
 
+// pushWriter sends each message to one peer, rotating through the peers.
+type pushWriter struct {
+	mu   sync.Mutex
+	ws   []*Conn
+	next int
+	sem  *semaphore
+}
+
+func newPushWriter() *pushWriter {
+	return &pushWriter{sem: newSemaphore()}
+}
+
+func (w *pushWriter) Close() error {
+	w.mu.Lock()
+	var err error
+	for _, c := range w.ws {
+		e := c.Close()
+		if e != nil && err == nil {
+			err = e
+		}
+	}
+	w.ws = nil
+	w.next = 0
+	w.mu.Unlock()
+	return err
+}
+
+func (w *pushWriter) addConn(c *Conn) {
+	w.mu.Lock()
+	w.sem.enable()
+	w.ws = append(w.ws, c)
+	w.mu.Unlock()
+}
+
+func (w *pushWriter) rmConn(c *Conn) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	for i := range w.ws {
+		if w.ws[i] != c {
+			continue
+		}
+		w.ws = append(w.ws[:i], w.ws[i+1:]...)
+		if len(w.ws) == 0 {
+			w.next = 0
+			return
+		}
+		// A peer before next slid the chosen peer down one slot.
+		if w.next > i {
+			w.next--
+		}
+		if w.next >= len(w.ws) {
+			w.next = 0
+		}
+		return
+	}
+}
+
+func (w *pushWriter) write(ctx context.Context, msg Msg) error {
+	w.sem.lock(ctx)
+	w.mu.Lock()
+	n := len(w.ws)
+	if n == 0 {
+		w.mu.Unlock()
+		return nil
+	}
+	if w.next >= n {
+		w.next = 0
+	}
+	peer := w.ws[w.next]
+	w.next++
+	if w.next >= n {
+		w.next = 0
+	}
+	w.mu.Unlock()
+
+	grp, _ := errgrp.WithContext(ctx)
+	grp.Go(func() error {
+		return peer.SendMsg(msg)
+	})
+	return grp.Wait()
+}
+
 var (
 	_ Socket = (*pushSocket)(nil)
+	_ wpool  = (*pushWriter)(nil)
 )

@@ -52,6 +52,49 @@ func TestPushRoundRobin(t *testing.T) {
 	}
 }
 
+func TestPushBlocksUntilPeer(t *testing.T) {
+	w := newPushWriter()
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+
+	done := make(chan error, 1)
+	go func() {
+		done <- w.write(ctx, NewMsg([]byte("x")))
+	}()
+
+	select {
+	case err := <-done:
+		t.Fatalf("send returned before a peer connected: %v", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	c := &captureConn{}
+	w.addConn(&Conn{rw: c, sec: nullSecurity{}})
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("send: %v", err)
+		}
+	case <-ctx.Done():
+		t.Fatal("send still blocked after a peer connected")
+	}
+	if !bytes.Contains(c.Bytes(), []byte("x")) {
+		t.Fatalf("peer got %q, want x", c.Bytes())
+	}
+
+	w.rmConn(w.ws[0])
+	waitCtx, waitCancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer waitCancel()
+	err := w.write(waitCtx, NewMsg([]byte("y")))
+	if err != context.DeadlineExceeded {
+		t.Fatalf("send with no peers: got %v, want deadline exceeded", err)
+	}
+	if bytes.Contains(c.Bytes(), []byte("y")) {
+		t.Fatal("message was sent with no peers")
+	}
+}
+
 func TestPushRoundRobinSkipsRemovedPeer(t *testing.T) {
 	w := newPushWriter()
 	c0 := &captureConn{}

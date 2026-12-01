@@ -7,7 +7,9 @@ package zmq4
 import (
 	"context"
 	"io"
+	"os"
 	"sync"
+	"time"
 
 	errgrp "github.com/quiknode-labs/zmq4/internal/errgroup"
 	"golang.org/x/sync/errgroup"
@@ -88,7 +90,9 @@ func (q *qreader) rmConn(r *Conn) {
 }
 
 func (q *qreader) read(ctx context.Context, msg *Msg) error {
-	q.sem.lock(ctx)
+	if err := q.sem.lock(ctx, 0); err != nil {
+		return err
+	}
 	select {
 	case <-ctx.Done():
 		return ctx.Err()
@@ -116,10 +120,11 @@ func (q *qreader) listen(ctx context.Context, r *Conn) {
 }
 
 type mwriter struct {
-	ctx context.Context
-	mu  sync.Mutex
-	ws  []*Conn
-	sem *semaphore
+	ctx     context.Context
+	timeout time.Duration
+	mu      sync.Mutex
+	ws      []*Conn
+	sem     *semaphore
 }
 
 func newMWriter(ctx context.Context) *mwriter {
@@ -167,7 +172,9 @@ func (mw *mwriter) rmConn(w *Conn) {
 }
 
 func (w *mwriter) write(ctx context.Context, msg Msg) error {
-	w.sem.lock(ctx)
+	if err := w.sem.lock(ctx, w.timeout); err != nil {
+		return err
+	}
 	grp, _ := errgrp.WithContext(ctx)
 	w.mu.Lock()
 	for i := range w.ws {
@@ -200,10 +207,23 @@ func (sem *semaphore) enable() {
 	}
 }
 
-func (sem *semaphore) lock(ctx context.Context) {
+// lock waits until a connection is live, ctx ends, or timeout elapses.
+// A non-positive timeout waits without a deadline. The deadline error is
+// os.ErrDeadlineExceeded. Context is the socket lifetime, not the I/O timeout.
+func (sem *semaphore) lock(ctx context.Context, timeout time.Duration) error {
+	var timer <-chan time.Time
+	if timeout > 0 {
+		t := time.NewTimer(timeout)
+		defer t.Stop()
+		timer = t.C
+	}
 	select {
 	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer:
+		return os.ErrDeadlineExceeded
 	case <-sem.ready:
+		return nil
 	}
 }
 

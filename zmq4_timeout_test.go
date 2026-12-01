@@ -6,6 +6,8 @@ package zmq4
 
 import (
 	"context"
+	"errors"
+	"net"
 	"testing"
 	"time"
 )
@@ -40,8 +42,9 @@ func TestPushTimeout(t *testing.T) {
 		if err == nil {
 			continue
 		}
-		if err != context.DeadlineExceeded {
-			t.Fatalf("expected a context.DeadlineExceeded error, got=%+v", err)
+		var ne net.Error
+		if !errors.As(err, &ne) || !ne.Timeout() {
+			t.Fatalf("expected a timeout error, got=%+v", err)
 		}
 		break
 	}

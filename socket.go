@@ -92,6 +92,9 @@ func newSocket(ctx context.Context, sockType SocketType, opts ...Option) *socket
 	if sck.log == nil {
 		sck.log = log.New(os.Stderr, "zmq4: ", 0)
 	}
+	if mw, ok := sck.w.(*mwriter); ok {
+		mw.timeout = sck.timeout
+	}
 
 	return sck
 }
@@ -153,9 +156,7 @@ func (sck *socket) Close() error {
 // Send puts the message on the outbound send queue.
 // Send blocks until the message can be queued or the send deadline expires.
 func (sck *socket) Send(msg Msg) error {
-	ctx, cancel := context.WithTimeout(sck.ctx, sck.Timeout())
-	defer cancel()
-	return sck.w.write(ctx, msg)
+	return sck.w.write(sck.ctx, msg)
 }
 
 // SendMulti puts the message on the outbound send queue.
@@ -163,9 +164,7 @@ func (sck *socket) Send(msg Msg) error {
 // The message will be sent as a multipart message.
 func (sck *socket) SendMulti(msg Msg) error {
 	msg.multipart = true
-	ctx, cancel := context.WithTimeout(sck.ctx, sck.Timeout())
-	defer cancel()
-	return sck.w.write(ctx, msg)
+	return sck.w.write(sck.ctx, msg)
 }
 
 // Recv receives a complete message.
@@ -287,6 +286,8 @@ connect:
 func (sck *socket) addConn(c *Conn) {
 	sck.mu.Lock()
 	defer sck.mu.Unlock()
+	c.timeout = sck.timeout
+	c.readTimeout = sck.typ == Req
 	sck.conns = append(sck.conns, c)
 	if len(c.Peer.Meta[sysSockID]) == 0 {
 		switch c.typ {

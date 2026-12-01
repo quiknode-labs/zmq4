@@ -8,7 +8,9 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"os"
 	"sync"
+	"time"
 )
 
 // NewRep returns a new REP ZeroMQ socket.
@@ -16,7 +18,7 @@ import (
 func NewRep(ctx context.Context, opts ...Option) Socket {
 	rep := &repSocket{newSocket(ctx, Rep, opts...)}
 	sharedState := newRepState()
-	rep.sck.w = newRepWriter(rep.sck.ctx, sharedState)
+	rep.sck.w = newRepWriter(rep.sck.ctx, sharedState, rep.sck.timeout)
 	rep.sck.r = newRepReader(rep.sck.ctx, sharedState)
 	return rep
 }
@@ -34,19 +36,14 @@ func (rep *repSocket) Close() error {
 // Send puts the message on the outbound send queue.
 // Send blocks until the message can be queued or the send deadline expires.
 func (rep *repSocket) Send(msg Msg) error {
-	ctx, cancel := context.WithTimeout(rep.sck.ctx, rep.sck.Timeout())
-	defer cancel()
-	return rep.sck.w.write(ctx, msg)
+	return rep.sck.Send(msg)
 }
 
 // SendMulti puts the message on the outbound send queue.
 // SendMulti blocks until the message can be queued or the send deadline expires.
 // The message will be sent as a multipart message.
 func (rep *repSocket) SendMulti(msg Msg) error {
-	msg.multipart = true
-	ctx, cancel := context.WithTimeout(rep.sck.ctx, rep.sck.Timeout())
-	defer cancel()
-	return rep.sck.w.write(ctx, msg)
+	return rep.sck.SendMulti(msg)
 }
 
 // Recv receives a complete message.
@@ -207,8 +204,9 @@ type repSendPayload struct {
 }
 
 type repWriter struct {
-	ctx   context.Context
-	state *repState
+	ctx     context.Context
+	timeout time.Duration
+	state   *repState
 
 	mu    sync.Mutex
 	conns []*Conn
@@ -223,11 +221,12 @@ func (r repSendPayload) buildReplyMsg() Msg {
 	return NewMsgFrom(frames...)
 }
 
-func newRepWriter(ctx context.Context, state *repState) *repWriter {
+func newRepWriter(ctx context.Context, state *repState, timeout time.Duration) *repWriter {
 	r := &repWriter{
-		ctx:    ctx,
-		state:  state,
-		sendCh: make(chan repSendPayload),
+		ctx:     ctx,
+		timeout: timeout,
+		state:   state,
+		sendCh:  make(chan repSendPayload),
 	}
 	go r.run()
 	return r
@@ -257,11 +256,19 @@ func (r *repWriter) rmConn(conn *Conn) {
 
 func (r *repWriter) write(ctx context.Context, msg Msg) error {
 	conn, preamble := r.state.Get()
+	var timer <-chan time.Time
+	if r.timeout > 0 {
+		t := time.NewTimer(r.timeout)
+		defer t.Stop()
+		timer = t.C
+	}
 	select {
 	case <-ctx.Done():
 		return ctx.Err()
 	case <-r.ctx.Done(): // repWriter.run() terminates on this, sendCh <- will not complete
 		return r.ctx.Err()
+	case <-timer:
+		return os.ErrDeadlineExceeded
 	case r.sendCh <- repSendPayload{conn, preamble, msg}:
 		return nil
 	}

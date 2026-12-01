@@ -12,6 +12,7 @@ import (
 	"net"
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
 var ErrClosedConn = errors.New("zmq4: read/write on closed connection")
@@ -37,8 +38,81 @@ type Conn struct {
 	closed         int32
 	onCloseErrorCB func(c *Conn)
 
+	// timeout is the socket send and synchronous-recv deadline.
+	// Non-positive means the connection waits without a deadline.
+	// Set once, before the connection is shared with reader or writer goroutines.
+	timeout time.Duration
+	// readTimeout applies timeout to reads on this connection.
+	// REQ reads on the caller. Background readers leave it false and block
+	// until a message arrives.
+	readTimeout bool
+
 	NonceIdx  uint64
 	SharedKey *[32]byte
+}
+
+// SetReadDeadline sets the deadline for future reads on the underlying connection.
+// A zero time clears the deadline.
+func (c *Conn) SetReadDeadline(t time.Time) error {
+	if c.rw == nil {
+		return nil
+	}
+	return c.rw.SetReadDeadline(t)
+}
+
+// SetWriteDeadline sets the deadline for future writes on the underlying connection.
+// A zero time clears the deadline.
+func (c *Conn) SetWriteDeadline(t time.Time) error {
+	if c.rw == nil {
+		return nil
+	}
+	return c.rw.SetWriteDeadline(t)
+}
+
+func (c *Conn) armReadDeadline() error {
+	if !c.readTimeout || c.timeout <= 0 || c.rw == nil {
+		return nil
+	}
+	return c.SetReadDeadline(time.Now().Add(c.timeout))
+}
+
+func (c *Conn) clearReadDeadline() {
+	if !c.readTimeout || c.timeout <= 0 || c.rw == nil {
+		return
+	}
+	_ = c.SetReadDeadline(time.Time{})
+}
+
+func (c *Conn) armWriteDeadline() error {
+	if c.timeout <= 0 || c.rw == nil {
+		return nil
+	}
+	return c.SetWriteDeadline(time.Now().Add(c.timeout))
+}
+
+func (c *Conn) clearWriteDeadline() {
+	if c.timeout <= 0 || c.rw == nil {
+		return
+	}
+	_ = c.SetWriteDeadline(time.Time{})
+}
+
+func isNetTimeout(err error) bool {
+	var ne net.Error
+	return errors.As(err, &ne) && ne.Timeout()
+}
+
+// failIO records a read or write error.
+// A timeout after bytes have already moved closes the connection: the ZMTP
+// stream is no longer framed.
+func (c *Conn) failIO(n int, err error) {
+	if err == nil {
+		return
+	}
+	c.checkIO(err)
+	if n > 0 && isNetTimeout(err) {
+		c.SetClosed()
+	}
 }
 
 func (c *Conn) Close() error {
@@ -178,6 +252,10 @@ func (c *Conn) SendCmd(name string, body []byte) error {
 	if err != nil {
 		return err
 	}
+	if err = c.armWriteDeadline(); err != nil {
+		return err
+	}
+	defer c.clearWriteDeadline()
 	return c.send(true, buf, false)
 }
 
@@ -186,6 +264,10 @@ func (c *Conn) SendMsg(msg Msg) error {
 	if c.Closed() {
 		return ErrClosedConn
 	}
+	if err := c.armWriteDeadline(); err != nil {
+		return err
+	}
+	defer c.clearWriteDeadline()
 	if msg.multipart {
 		return c.sendMulti(msg)
 	}
@@ -330,8 +412,9 @@ func (c *Conn) sendMulti(msg Msg) error {
 		buffers = append(buffers, hdr[:hsz], frame)
 	}
 
-	if _, err := buffers.WriteTo(c.rw); err != nil {
-		c.checkIO(err)
+	n, err := buffers.WriteTo(c.rw)
+	if err != nil {
+		c.failIO(int(n), err)
 		return err
 	}
 
@@ -377,20 +460,22 @@ func (c *Conn) send(isCommand bool, body []byte, more bool) error {
 		hsz = 2
 		hdr[1] = uint8(size)
 	}
-	if _, err := c.rw.Write(hdr[:hsz]); err != nil {
-		c.checkIO(err)
+	n, err := c.rw.Write(hdr[:hsz])
+	if err != nil {
+		c.failIO(n, err)
 		return err
 	}
 
-	if _, err := c.rw.Write(body); err != nil {
-		c.checkIO(err)
+	n, err = c.rw.Write(body)
+	if err != nil {
+		c.failIO(n, err)
 		return err
 	}
 
 	return nil
 }
 
-// read returns the isCommand flag, the body of the message, and optionally an error
+// read returns the isCommand flag, the body of the message, and optionally an error.
 func (c *Conn) read() Msg {
 	var (
 		header  [2]byte
@@ -401,14 +486,21 @@ func (c *Conn) read() Msg {
 		isCmd   = false
 	)
 
+	if msg.err = c.armReadDeadline(); msg.err != nil {
+		return msg
+	}
+	defer c.clearReadDeadline()
+
+	// started is true once any byte of this message has been read.
+	// A later timeout is fatal: the frame stream can no longer be resynced.
+	started := false
 	for hasMore {
 
 		// Read out the header
-		_, msg.err = io.ReadFull(c.rw, header[:])
-		if msg.err != nil {
-			c.checkIO(msg.err)
+		if !c.readFull(header[:], &msg, started) {
 			return msg
 		}
+		started = true
 
 		fl := flag(header[0])
 
@@ -423,9 +515,7 @@ func (c *Conn) read() Msg {
 			// We already have the first byte, so assign it, and then read the rest
 			longHdr[0] = header[1]
 
-			_, msg.err = io.ReadFull(c.rw, longHdr[1:])
-			if msg.err != nil {
-				c.checkIO(msg.err)
+			if !c.readFull(longHdr[1:], &msg, started) {
 				return msg
 			}
 
@@ -438,9 +528,7 @@ func (c *Conn) read() Msg {
 		}
 
 		body := make([]byte, size)
-		_, msg.err = io.ReadFull(c.rw, body)
-		if msg.err != nil {
-			c.checkIO(msg.err)
+		if !c.readFull(body, &msg, started) {
 			return msg
 		}
 
@@ -466,6 +554,22 @@ func (c *Conn) read() Msg {
 		msg.Type = CmdMsg
 	}
 	return msg
+}
+
+// readFull reads len(dst) bytes. It reports false when msg.err is set.
+func (c *Conn) readFull(dst []byte, msg *Msg, started bool) bool {
+	n, err := io.ReadFull(c.rw, dst)
+	if err == nil {
+		return true
+	}
+	c.failIO(n, err)
+	// A timeout before the first byte leaves the stream framed, so the
+	// connection stays open. Any later timeout has already consumed a header.
+	if isNetTimeout(err) && (n > 0 || started) {
+		c.SetClosed()
+	}
+	msg.err = err
+	return false
 }
 
 func (conn *Conn) subscribe(msg Msg) {

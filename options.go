@@ -44,7 +44,9 @@ func WithDialerTimeout(timeout time.Duration) Option {
 	}
 }
 
-// WithTimeout sets the timeout value for socket operations
+// WithTimeout sets the socket send and synchronous-recv timeout.
+// The timeout is applied with SetReadDeadline and SetWriteDeadline on the
+// underlying connection. A non-positive timeout waits without a deadline.
 func WithTimeout(timeout time.Duration) Option {
 	return func(s *socket) {
 		s.timeout = timeout

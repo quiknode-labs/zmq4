@@ -8,6 +8,7 @@ import (
 	"context"
 	"net"
 	"sync"
+	"time"
 )
 
 // NewRouter returns a new ROUTER ZeroMQ socket.
@@ -15,7 +16,7 @@ import (
 func NewRouter(ctx context.Context, opts ...Option) Socket {
 	router := &routerSocket{newSocket(ctx, Router, opts...)}
 	router.sck.r = newRouterQReader(router.sck.ctx)
-	router.sck.w = newRouterMWriter(router.sck.ctx)
+	router.sck.w = newRouterMWriter(router.sck.ctx, router.sck.timeout)
 	return router
 }
 
@@ -32,9 +33,7 @@ func (router *routerSocket) Close() error {
 // Send puts the message on the outbound send queue.
 // Send blocks until the message can be queued or the send deadline expires.
 func (router *routerSocket) Send(msg Msg) error {
-	ctx, cancel := context.WithTimeout(router.sck.ctx, router.sck.Timeout())
-	defer cancel()
-	return router.sck.w.write(ctx, msg)
+	return router.sck.Send(msg)
 }
 
 // SendMulti puts the message on the outbound send queue.
@@ -140,7 +139,9 @@ func (q *routerQReader) rmConn(r *Conn) {
 }
 
 func (q *routerQReader) read(ctx context.Context, msg *Msg) error {
-	q.sem.lock(ctx)
+	if err := q.sem.lock(ctx, 0); err != nil {
+		return err
+	}
 	select {
 	case <-ctx.Done():
 		return ctx.Err()
@@ -172,17 +173,19 @@ func (q *routerQReader) listen(ctx context.Context, r *Conn) {
 // routerMWriter routes outbound messages by peer identity.
 // A later connection with the same identity replaces the previous route.
 type routerMWriter struct {
-	ctx context.Context
-	mu  sync.Mutex
-	ws  map[string]*Conn // keyed by peer Identity
-	sem *semaphore
+	ctx     context.Context
+	timeout time.Duration
+	mu      sync.Mutex
+	ws      map[string]*Conn // keyed by peer Identity
+	sem     *semaphore
 }
 
-func newRouterMWriter(ctx context.Context) *routerMWriter {
+func newRouterMWriter(ctx context.Context, timeout time.Duration) *routerMWriter {
 	return &routerMWriter{
-		ctx: ctx,
-		ws:  make(map[string]*Conn),
-		sem: newSemaphore(),
+		ctx:     ctx,
+		timeout: timeout,
+		ws:      make(map[string]*Conn),
+		sem:     newSemaphore(),
 	}
 }
 
@@ -221,7 +224,9 @@ func (mw *routerMWriter) rmConn(w *Conn) {
 }
 
 func (w *routerMWriter) write(ctx context.Context, msg Msg) error {
-	w.sem.lock(ctx)
+	if err := w.sem.lock(ctx, w.timeout); err != nil {
+		return err
+	}
 	id := string(msg.Frames[0])
 	w.mu.Lock()
 	peer := w.ws[id]

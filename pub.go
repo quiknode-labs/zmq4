@@ -44,19 +44,14 @@ func (pub *pubSocket) Close() error {
 // Send puts the message on the outbound send queue.
 // Send blocks until the message can be queued or the send deadline expires.
 func (pub *pubSocket) Send(msg Msg) error {
-	ctx, cancel := context.WithTimeout(pub.sck.ctx, pub.sck.Timeout())
-	defer cancel()
-	return pub.sck.w.write(ctx, msg)
+	return pub.sck.Send(msg)
 }
 
 // SendMulti puts the message on the outbound send queue.
 // SendMulti blocks until the message can be queued or the send deadline expires.
 // The message will be sent as a multipart message.
 func (pub *pubSocket) SendMulti(msg Msg) error {
-	msg.multipart = true
-	ctx, cancel := context.WithTimeout(pub.sck.ctx, pub.sck.Timeout())
-	defer cancel()
-	return pub.sck.w.write(ctx, msg)
+	return pub.sck.SendMulti(msg)
 }
 
 // Recv receives a complete message.
@@ -176,7 +171,9 @@ func (q *pubQReader) rmConn(r *Conn) {
 }
 
 func (q *pubQReader) read(ctx context.Context, msg *Msg) error {
-	q.sem.lock(ctx)
+	if err := q.sem.lock(ctx, 0); err != nil {
+		return err
+	}
 	select {
 	case <-ctx.Done():
 	case *msg = <-q.c:

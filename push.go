@@ -8,7 +8,9 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"os"
 	"sync"
+	"time"
 
 	errgrp "github.com/quiknode-labs/zmq4/internal/errgroup"
 )
@@ -18,7 +20,9 @@ import (
 func NewPush(ctx context.Context, opts ...Option) Socket {
 	push := &pushSocket{newSocket(ctx, Push, opts...)}
 	push.sck.r = nil
-	push.sck.w = newPushWriter()
+	w := newPushWriter()
+	w.timeout = push.sck.timeout
+	push.sck.w = w
 	return push
 }
 
@@ -84,10 +88,11 @@ func (push *pushSocket) SetOption(name string, value interface{}) error {
 // pushWriter sends each message to one peer, rotating through the peers.
 // A send waits while no peer is connected.
 type pushWriter struct {
-	mu   sync.Mutex
-	cond *sync.Cond
-	ws   []*Conn
-	next int
+	mu      sync.Mutex
+	cond    *sync.Cond
+	ws      []*Conn
+	next    int
+	timeout time.Duration
 }
 
 func newPushWriter() *pushWriter {
@@ -155,7 +160,9 @@ func (w *pushWriter) write(ctx context.Context, msg Msg) error {
 	return grp.Wait()
 }
 
-// readyPeer returns the next peer, waiting until one is connected or ctx ends.
+// readyPeer returns the next peer, waiting until one is connected, ctx ends,
+// or the send timeout elapses. The timeout is os.ErrDeadlineExceeded.
+// A blocked write on the returned peer uses SetWriteDeadline.
 func (w *pushWriter) readyPeer(ctx context.Context) (*Conn, error) {
 	stop := context.AfterFunc(ctx, func() {
 		w.mu.Lock()
@@ -164,11 +171,25 @@ func (w *pushWriter) readyPeer(ctx context.Context) (*Conn, error) {
 	})
 	defer stop()
 
+	timedOut := false
+	if w.timeout > 0 {
+		timer := time.AfterFunc(w.timeout, func() {
+			w.mu.Lock()
+			timedOut = true
+			w.cond.Broadcast()
+			w.mu.Unlock()
+		})
+		defer timer.Stop()
+	}
+
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	for len(w.ws) == 0 {
 		if err := ctx.Err(); err != nil {
 			return nil, err
+		}
+		if timedOut {
+			return nil, os.ErrDeadlineExceeded
 		}
 		w.cond.Wait()
 	}

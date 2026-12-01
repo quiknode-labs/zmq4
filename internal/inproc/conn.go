@@ -24,6 +24,10 @@ type conn struct {
 	localDone  chan struct{}
 	remoteDone <-chan struct{}
 
+	// pending is the unread tail of the last chunk. Reads may be smaller
+	// than a Write, as when ZMTP takes a 2-byte header from a whole frame.
+	pending []byte
+
 	rdeadline pipeDeadline
 	wdeadline pipeDeadline
 }
@@ -69,6 +73,13 @@ func (c *conn) Read(data []byte) (int, error) {
 }
 
 func (c *conn) read(data []byte) (int, error) {
+	if len(data) == 0 {
+		return 0, nil
+	}
+	if n, ok := c.consume(data); ok {
+		return n, nil
+	}
+
 	switch {
 	case isClosedChan(c.localDone):
 		return 0, io.ErrClosedPipe
@@ -80,14 +91,28 @@ func (c *conn) read(data []byte) (int, error) {
 
 	select {
 	case bw := <-c.r:
-		nr := copy(data, bw)
-		if len(data) < len(bw) {
-			return nr, io.ErrShortBuffer
+		n := copy(data, bw)
+		if n < len(bw) {
+			// Own the tail. The sender may reuse its buffer once Write returns.
+			c.pending = append([]byte(nil), bw[n:]...)
 		}
-		return nr, nil
+		return n, nil
 	case <-c.rdeadline.wait():
 		return 0, timeoutError{}
 	}
+}
+
+// consume returns bytes saved from an earlier chunk.
+func (c *conn) consume(data []byte) (int, bool) {
+	if len(c.pending) == 0 {
+		return 0, false
+	}
+	n := copy(data, c.pending)
+	c.pending = c.pending[n:]
+	if len(c.pending) == 0 {
+		c.pending = nil
+	}
+	return n, true
 }
 
 func (c *conn) LocalAddr() net.Addr  { return c.addr }

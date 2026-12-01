@@ -65,6 +65,55 @@ func chunkedCopy(w io.Writer, r io.Reader) error {
 	return err
 }
 
+func TestReadKeepsUnreadTail(t *testing.T) {
+	pipe := newPipe(Addr("partial-read"))
+	defer pipe.Close()
+
+	payload := []byte("hello-inproc")
+	errc := make(chan error, 1)
+	go func() {
+		_, err := pipe.p1.Write(payload)
+		errc <- err
+	}()
+
+	head := make([]byte, 2)
+	if _, err := io.ReadFull(pipe.p2, head); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-errc; err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(head, payload[:2]) {
+		t.Fatalf("head = %q", head)
+	}
+
+	rest := make([]byte, len(payload)-2)
+	if _, err := io.ReadFull(pipe.p2, rest); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(rest, payload[2:]) {
+		t.Fatalf("rest = %q", rest)
+	}
+}
+
+func TestReadSpansChunks(t *testing.T) {
+	pipe := newPipe(Addr("span-chunks"))
+	defer pipe.Close()
+
+	go func() {
+		_, _ = pipe.p1.Write([]byte("abcd"))
+		_, _ = pipe.p1.Write([]byte("ef"))
+	}()
+
+	buf := make([]byte, 6)
+	if _, err := io.ReadFull(pipe.p2, buf); err != nil {
+		t.Fatal(err)
+	}
+	if string(buf) != "abcdef" {
+		t.Fatalf("got %q", buf)
+	}
+}
+
 func TestRW(t *testing.T) {
 	const ep = "inproc://rw-srv"
 	lst, err := Listen(ep)

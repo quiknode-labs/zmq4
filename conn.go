@@ -377,12 +377,10 @@ func (c *Conn) send(isCommand bool, body []byte, more bool) error {
 		hsz = 2
 		hdr[1] = uint8(size)
 	}
-	if _, err := c.rw.Write(hdr[:hsz]); err != nil {
-		c.checkIO(err)
-		return err
-	}
-
-	if _, err := c.rw.Write(body); err != nil {
+	frame := make([]byte, hsz+len(body))
+	copy(frame, hdr[:hsz])
+	copy(frame[hsz:], body)
+	if _, err := c.rw.Write(frame); err != nil {
 		c.checkIO(err)
 		return err
 	}

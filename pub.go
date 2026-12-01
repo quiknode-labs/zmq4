@@ -38,7 +38,16 @@ type pubSocket struct {
 
 // Close closes the open Socket
 func (pub *pubSocket) Close() error {
-	return pub.sck.Close()
+	// Stop subscriber send goroutines before the socket drops the conns.
+	// socket.Close cancels the context and closes connections, but the
+	// per-subscriber goroutines only leave their receive when the channel
+	// is closed or that context is already done.
+	werr := pub.sck.w.Close()
+	serr := pub.sck.Close()
+	if werr != nil {
+		return werr
+	}
+	return serr
 }
 
 // Send puts the message on the outbound send queue.
@@ -223,6 +232,7 @@ type pubMWriter struct {
 	ctx         context.Context
 	mu          sync.RWMutex
 	subscribers map[*Conn]chan Msg
+	closed      bool
 
 	hwm atomic.Int64
 }
@@ -239,9 +249,11 @@ func newPubMWriter(ctx context.Context) *pubMWriter {
 func (w *pubMWriter) Close() error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-
-	for conn, channel := range w.subscribers {
-		_ = conn.Close()
+	if w.closed {
+		return nil
+	}
+	w.closed = true
+	for _, channel := range w.subscribers {
 		close(channel)
 	}
 	w.subscribers = nil
@@ -251,17 +263,24 @@ func (w *pubMWriter) Close() error {
 func (mw *pubMWriter) addConn(w *Conn) {
 	mw.mu.Lock()
 	defer mw.mu.Unlock()
+	if mw.closed {
+		return
+	}
 
 	c := make(chan Msg, mw.hwm.Load())
 	mw.subscribers[w] = c
 	go func() {
 		for {
-			msg, ok := <-c
-			if !ok {
-				break
-			}
-			if w.subscribed(msg.Frames[0]) {
-				_ = w.SendMsg(msg)
+			select {
+			case <-mw.ctx.Done():
+				return
+			case msg, ok := <-c:
+				if !ok {
+					return
+				}
+				if w.subscribed(msg.Frames[0]) {
+					_ = w.SendMsg(msg)
+				}
 			}
 		}
 	}()
@@ -270,17 +289,26 @@ func (mw *pubMWriter) addConn(w *Conn) {
 func (mw *pubMWriter) rmConn(w *Conn) {
 	mw.mu.Lock()
 	defer mw.mu.Unlock()
+	if mw.subscribers == nil {
+		return
+	}
 
 	if channel, ok := mw.subscribers[w]; ok {
-		_ = w.Close()
 		delete(mw.subscribers, w)
 		close(channel)
+		_ = w.Close()
 	}
 }
 
 func (w *pubMWriter) write(ctx context.Context, msg Msg) error {
 	w.mu.RLock()
 	defer w.mu.RUnlock()
+	if w.closed {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return nil
+	}
 
 	for _, channel := range w.subscribers {
 		select {

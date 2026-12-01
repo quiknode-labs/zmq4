@@ -25,7 +25,13 @@ type xpubSocket struct {
 
 // Close closes the open Socket
 func (xpub *xpubSocket) Close() error {
-	return xpub.sck.Close()
+	// XPUB uses pubMWriter. Close it so subscriber send goroutines exit.
+	werr := xpub.sck.w.Close()
+	serr := xpub.sck.Close()
+	if werr != nil {
+		return werr
+	}
+	return serr
 }
 
 // Send puts the message on the outbound send queue.
